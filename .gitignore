@@ -1,0 +1,9 @@
+# ⚠️ Arquivos sensíveis — NUNCA subir para o GitHub
+mailu.env
+EASYPANEL_ENV.txt
+*.env
+.env*
+
+# Dados gerados em runtime
+/data/
+*.log

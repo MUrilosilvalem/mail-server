@@ -1,0 +1,214 @@
+version: "3.8"
+
+# ============================================================
+# Mailu - Servidor de E-mail para castrolaboratorio.com
+# Deploy via GitHub + Easypanel
+# Variáveis sensíveis definidas no painel do Easypanel
+# ============================================================
+
+x-mailu-env: &mailu-env
+  # ── Domínio ───────────────────────────────────────────────
+  DOMAIN: ${DOMAIN:-castrolaboratorio.com}
+  HOSTNAMES: ${HOSTNAMES:-mail.castrolaboratorio.com}
+  POSTMASTER: ${POSTMASTER:-admin}
+  SECRET_KEY: ${SECRET_KEY}
+
+  # ── Banco de dados ────────────────────────────────────────
+  DB_FLAVOR: postgresql
+  DB_HOST: db
+  DB_PORT: "5432"
+  DB_NAME: mailu
+  DB_USER: mailu
+  DB_PW: ${DB_PASSWORD}
+
+  # ── Caminhos ─────────────────────────────────────────────
+  ROOT: /data/mailu
+
+  # ── TLS ───────────────────────────────────────────────────
+  TLS_FLAVOR: ${TLS_FLAVOR:-letsencrypt}
+
+  # ── Funcionalidades ───────────────────────────────────────
+  WEBMAIL: roundcube
+  ANTIVIRUS: clamav
+  ANTISPAM: rspamd
+  FETCHMAIL_ENABLED: "True"
+  MESSAGE_SIZE_LIMIT: "50000000"
+
+  # ── Rede interna ──────────────────────────────────────────
+  SUBNET: 192.168.203.0/24
+
+  # ── Localização ───────────────────────────────────────────
+  DEFAULT_LANGUAGE: pt
+  TIMEZONE: America/Bahia
+
+  # ── Rate limit / segurança ────────────────────────────────
+  AUTH_RATELIMIT_IP: 60/hour
+  AUTH_RATELIMIT_USER: 100/day
+
+  # ── Logs ──────────────────────────────────────────────────
+  LOG_LEVEL: WARNING
+
+  # ── Relay SMTP (opcional) ─────────────────────────────────
+  RELAYHOST: ${RELAYHOST:-}
+  RELAYUSER: ${RELAYUSER:-}
+  RELAYPASSWORD: ${RELAYPASSWORD:-}
+
+services:
+
+  # ── Redis ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: always
+    volumes:
+      - redis-data:/data
+    networks:
+      - mailu-net
+
+  # ── PostgreSQL ────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: mailu
+      POSTGRES_USER: mailu
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks:
+      - mailu-net
+
+  # ── DNS resolver interno ──────────────────────────────────
+  resolver:
+    image: ghcr.io/mailu/unbound:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    networks:
+      mailu-net:
+        ipv4_address: 192.168.203.254
+
+  # ── Frontend (nginx + TLS) ────────────────────────────────
+  front:
+    image: ghcr.io/mailu/nginx:2.0
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+      - "995:995"
+    environment:
+      <<: *mailu-env
+    volumes:
+      - certs:/certs
+      - /data/mailu/overrides/nginx:/overrides:ro
+    depends_on:
+      - resolver
+    dns:
+      - 192.168.203.254
+    networks:
+      - mailu-net
+
+  # ── Painel admin ──────────────────────────────────────────
+  admin:
+    image: ghcr.io/mailu/admin:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - /data/mailu/data:/data
+      - dkim:/dkim
+    depends_on:
+      - redis
+      - db
+    networks:
+      - mailu-net
+
+  # ── SMTP (Postfix) ────────────────────────────────────────
+  smtp:
+    image: ghcr.io/mailu/postfix:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - /data/mailu/mailqueue:/queue
+      - /data/mailu/overrides/postfix:/overrides:ro
+    depends_on:
+      - front
+      - resolver
+    dns:
+      - 192.168.203.254
+    networks:
+      - mailu-net
+
+  # ── IMAP (Dovecot) ────────────────────────────────────────
+  imap:
+    image: ghcr.io/mailu/dovecot:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - /data/mailu/mail:/mail
+      - /data/mailu/overrides/dovecot:/overrides:ro
+    depends_on:
+      - front
+    networks:
+      - mailu-net
+
+  # ── Antispam (rspamd) ─────────────────────────────────────
+  antispam:
+    image: ghcr.io/mailu/rspamd:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    depends_on:
+      - front
+      - redis
+    volumes:
+      - /data/mailu/filter:/var/lib/rspamd
+      - /data/mailu/overrides/rspamd:/overrides:ro
+    dns:
+      - 192.168.203.254
+    networks:
+      - mailu-net
+
+  # ── Antivírus (ClamAV) ────────────────────────────────────
+  antivirus:
+    image: ghcr.io/mailu/clamav:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - /data/mailu/filter:/data
+    networks:
+      - mailu-net
+
+  # ── Webmail (Roundcube) ───────────────────────────────────
+  webmail:
+    image: ghcr.io/mailu/roundcube:2.0
+    restart: always
+    environment:
+      <<: *mailu-env
+    volumes:
+      - /data/mailu/webmail:/data
+    depends_on:
+      - imap
+    networks:
+      - mailu-net
+
+# ── Volumes ───────────────────────────────────────────────
+volumes:
+  redis-data:
+  db-data:
+  certs:
+  dkim:
+
+# ── Rede interna ──────────────────────────────────────────
+networks:
+  mailu-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.203.0/24
